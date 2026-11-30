@@ -77,7 +77,7 @@ int m3b3c_main(void);
 #if ONE_60
 #define ONE_NAME_V "30->60, Lossless Scaling (the module of m3b3c.elf 9ee710a7)"
 #else
-#define ONE_NAME_V "40->120, motion-vector frame generation"
+#define ONE_NAME_V "40->90 test, motion-vector frame generation (40 FPS base, 120 Hz)"
 #endif
 #if ONE_TESTER
 #define ONE_NAME_T ONE_NAME_V ", tester build"

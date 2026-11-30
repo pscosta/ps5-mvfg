@@ -41,6 +41,12 @@
       <Line Type="bytes" Address="0x08f03968" Value="0000c04501000000" />
     </PatchList>
   </Metadata>
+  <Metadata Title="the game" Name="50% internal resolution" Note="Sets GTA VI's internal resolution scale to 50%. Original bytes verified against PPSA38500 eboot.bin (app 01.002.001). Applies at the next launch." Author="HSgod v1.18" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+    <PatchList>
+      <Line Type="bytes" Address="0x066eadc0" Value="b89607003f898790000000898794000000c3" />
+      <Line Type="bytes" Address="0x066e6bc5" Value="b89607003fc5f96ec0eb37" />
+    </PatchList>
+  </Metadata>
   <Metadata Title="the game" Name="Built-in FPS counter" Note="The game's own FPS / CPU / GPU counter at the bottom of the screen, with its FPS and CPU fields fixed. Uses 36 bytes at 0x09369480 in the code's free tail: check other patches you combine it with do not use that range." Author="ps5-mvfg" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
     <PatchList>
       <Line Type="bytes" Address="0x01b51dec" Value="eb" />

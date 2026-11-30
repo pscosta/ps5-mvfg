@@ -2,10 +2,11 @@
  * Staged as /tmp/loop_label.inc by setup.sh when G6_MULTIGEN=1; loop_label_paced.inc (item 15, the proven
  * 30->60 loop) stays the default. Same design as the paced loop (HANDOFF items 11-15), generalised:
  *  - before arming, module_start times the display's vblank on the game's handle (measure_refresh):
- *    ~120 Hz -> 2 generated per real (t = 1/3, 2/3) at a 40 fps base; ~60 Hz -> 1 (t = 1/2) at 30 fps.
- *    The hook's limiter period is (gens + 1) vblanks, so each real frame and each generated one is on
- *    screen for exactly one vblank: gen 1/3, gen 2/3, real (or gen 1/2, real). Never shorter than the frame the
- *    game is timed for (game_fps_read, 2026-12-01): as shipped that is 30 fps, and faster it ran too fast.
+ *    AUTO uses 2 generated per real at ~120 Hz (40 fps base) and 1 at ~60 Hz (30 fps base). The explicit 40->90
+ *    mode keeps the 120 Hz / 40 fps base period and uses a 1,1,1,2 generated-frame cadence. AUTO's two generated
+ *    frames each occupy one vblank; at 40->90 a one-gen frame occupies two vblanks and the real frame one, so the
+ *    90 fps average has uneven 16.7/8.3 ms intervals. The fourth real frame has two generated frames.
+ *    Never set the base period shorter than the rate the game is timed for (game_fps_read).
  *  - the SetFlip hook keeps the limiter + display back-pressure (VideoOut holding > gens + 1 of our flips)
  *    and replaces the game's flip with a colour flush + a "frame N rendered" label in its own DCB.
  *  - THE GATE (gens 2): the hook holds the game's NEXT frame (its DCB is submitted after the hook returns)
@@ -20,6 +21,8 @@
  *  - pause/stop restore the game's own flip rate (the period's vblanks - 1: 1 = 30 at 60 Hz, 2 = 40 at 120 Hz). */
 
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #define FLIP_RING 16
 struct label_slot
@@ -68,9 +71,48 @@ static volatile uint64_t g_chain_gate = 0; /* the last seq whose chain is submit
  * and only cost the game 12 ms per try; the directory /data/ps5-fg-gate turns it on (polled live) */
 static volatile bool g_gate_on = false;
 static bool g_gate_wanted = false;
-/* the live generation count: /data/ps5-fg-gens0|gens1 override measure_refresh's choice (g_gens_auto) */
+/* Frame generation menu modes: AUTO follows refresh, 1x makes one, 40->90 uses a 1,1,1,2 cadence at a 40 fps
+ * base and 120 Hz, OFF makes none. The 40->90 pattern keeps the three-vblank base period: the 1-gen frames occupy
+ * two vblanks for the generated frame and one for the real frame; every fourth real adds a second generated frame. */
+enum
+{
+    FG_MODE_AUTO = 0,
+    FG_MODE_ONE = 1,
+    FG_MODE_40_TO_90 = 2,
+    FG_MODE_OFF = 3
+};
+static volatile uint32_t g_gens_mode = FG_MODE_AUTO;
+/* the live generation mode: the worker changes it from /data/ps5-fg-gens0|gens1|gens90 */
 static uint32_t g_gens_auto = 1;
 static uint64_t g_gens_changes = 0;
+static uint32_t gens_for_seq(uint64_t seq)
+{
+    switch (g_gens_mode)
+    {
+    case FG_MODE_ONE:
+        return 1;
+    case FG_MODE_40_TO_90:
+        return (seq & 3u) == 0u ? 2u : 1u; /* one extra generated frame every fourth real frame */
+    case FG_MODE_OFF:
+        return 0;
+    default:
+        return g_gens_auto;
+    }
+}
+static uint64_t period_for_mode(uint32_t mode)
+{
+    switch (mode)
+    {
+    case FG_MODE_ONE:
+        return g_vblank_ticks * 2u;
+    case FG_MODE_40_TO_90:
+        return g_vblank_ticks * 3u; /* keep the 40 fps base at 120 Hz */
+    case FG_MODE_OFF:
+        return g_vblank_ticks;
+    default:
+        return g_vblank_ticks * (g_gens_auto + 1u);
+    }
+}
 extern "C" void ps5vk_ps5_set_flags(VkDevice device, uint32_t flags); /* patch_driver_ps5flags.py */
 static uint32_t g_driver_flags = 0;
 /* the live A/B /data/ps5-fg-hidegens: the chains keep running inline, only the real frames are shown - artifacts
@@ -551,6 +593,176 @@ static const char *fg_off_reason(void)
     return "toggled off";
 }
 
+/* Opt-in, bounded submit-cadence capture. The present thread only writes a small record into this SPSC ring; the
+ * worker drains it from poll_live_switches and is the only thread that opens, writes, or closes the CSV. A 60 s cap
+ * bounds both the CPU work and the file (at most 7200 records at 120 submitted frames/s). */
+#define FRAME_TIME_PATH "/data/ps5-frame-time.csv"
+#define FRAME_TIME_FLAG "/data/ps5-fg-frame-time"
+#define FRAME_TIME_SECONDS 60u
+#define FRAME_TIME_ROWS (120u * FRAME_TIME_SECONDS)
+enum
+{
+    FT_GEN1,
+    FT_GEN2,
+    FT_REAL
+};
+struct frame_time_sample
+{
+    uint64_t seq, tsc;
+    uint32_t kind, mode, gens, accepted;
+};
+static frame_time_sample g_ft_samples[FRAME_TIME_ROWS];
+static volatile uint32_t g_ft_head = 0, g_ft_tail = 0;
+static volatile bool g_ft_active = false, g_ft_limit = false;
+static bool g_ft_done = false;
+static int g_ft_fd = -1;
+static uint64_t g_ft_start_tsc = 0, g_ft_prev_tsc = 0;
+
+static void frame_time_record(uint64_t seq, uint32_t kind, uint32_t gens, bool accepted)
+{
+    if (!__atomic_load_n(&g_ft_active, __ATOMIC_ACQUIRE))
+        return;
+    const uint64_t now = tsc();
+    if (TSC_NS(g_ft_start_tsc, now) >= (uint64_t)FRAME_TIME_SECONDS * 1000000000ull)
+    {
+        __atomic_store_n(&g_ft_limit, true, __ATOMIC_RELEASE);
+        return;
+    }
+    const uint32_t head = __atomic_load_n(&g_ft_head, __ATOMIC_RELAXED);
+    const uint32_t tail = __atomic_load_n(&g_ft_tail, __ATOMIC_ACQUIRE);
+    if (head - tail >= FRAME_TIME_ROWS)
+    {
+        __atomic_store_n(&g_ft_limit, true, __ATOMIC_RELEASE);
+        return;
+    }
+    frame_time_sample &s = g_ft_samples[head % FRAME_TIME_ROWS];
+    s.seq = seq;
+    s.tsc = now;
+    s.kind = kind;
+    s.mode = __atomic_load_n(&g_gens_mode, __ATOMIC_RELAXED);
+    s.gens = gens;
+    s.accepted = accepted ? 1u : 0u;
+    __atomic_store_n(&g_ft_head, head + 1u, __ATOMIC_RELEASE);
+}
+
+static bool frame_time_write(const char *p, size_t n)
+{
+    while (n)
+    {
+        const ssize_t w = write(g_ft_fd, p, n);
+        if (w <= 0)
+            return false;
+        p += w;
+        n -= (size_t)w;
+    }
+    return true;
+}
+
+static const char *frame_time_mode_name(uint32_t mode)
+{
+    switch (mode)
+    {
+    case FG_MODE_ONE: return "1x";
+    case FG_MODE_40_TO_90: return "40-to-90";
+    case FG_MODE_OFF: return "off";
+    default: return "auto";
+    }
+}
+
+static const char *frame_time_kind_name(uint32_t kind)
+{
+    return kind == FT_GEN1 ? "gen1" : kind == FT_GEN2 ? "gen2" : "real";
+}
+
+static void frame_time_flush(void)
+{
+    const uint32_t head = __atomic_load_n(&g_ft_head, __ATOMIC_ACQUIRE);
+    uint32_t tail = __atomic_load_n(&g_ft_tail, __ATOMIC_RELAXED);
+    char buf[16384];
+    size_t used = 0;
+    while (tail != head)
+    {
+        const frame_time_sample s = g_ft_samples[tail % FRAME_TIME_ROWS];
+        const uint64_t elapsed_ms = g_tsc_hz ? TSC_NS(g_ft_start_tsc, s.tsc) / 1000000ull : 0;
+        const uint64_t delta_us = g_ft_prev_tsc && g_tsc_hz ? TSC_NS(g_ft_prev_tsc, s.tsc) / 1000ull : 0;
+        const int n = snprintf(buf + used, sizeof(buf) - used, "%llu,%s,%s,%u,%llu,%llu,%u\n",
+                               (unsigned long long)s.seq, frame_time_kind_name(s.kind),
+                               frame_time_mode_name(s.mode), (unsigned)s.gens, (unsigned long long)elapsed_ms,
+                               (unsigned long long)delta_us, (unsigned)s.accepted);
+        if (n < 0 || (size_t)n >= sizeof(buf) - used)
+            break;
+        used += (size_t)n;
+        g_ft_prev_tsc = s.tsc;
+        tail++;
+    }
+    if (used && g_ft_fd >= 0 && !frame_time_write(buf, used))
+    {
+        __atomic_store_n(&g_ft_active, false, __ATOMIC_RELEASE);
+        g_ft_done = true;
+        close(g_ft_fd);
+        g_ft_fd = -1;
+        flog("/data/ps5-worker.txt", "frame-time CSV: write failed; capture stopped\n");
+    }
+    __atomic_store_n(&g_ft_tail, tail, __ATOMIC_RELEASE);
+}
+
+/* Called only by the worker thread (poll_live_switches): open once at start, append a batch every poll, and close at
+ * the user turning it off or after 60 seconds. Timestamps are successful VideoOut submission-return times, not panel
+ * scanout timestamps; a 40->90 run is expected to show the 8.3/16.7 ms cadence rather than uniform 90 Hz. */
+static void frame_time_poll(void)
+{
+    struct stat st;
+    const bool want = stat(FRAME_TIME_FLAG, &st) == 0;
+    if (!want)
+    {
+        if (g_ft_active)
+        {
+            __atomic_store_n(&g_ft_active, false, __ATOMIC_RELEASE);
+            frame_time_flush();
+            flog("/data/ps5-worker.txt", "frame-time CSV: stopped by menu\n");
+        }
+        if (g_ft_fd >= 0)
+            close(g_ft_fd), g_ft_fd = -1;
+        g_ft_done = false;
+        __atomic_store_n(&g_ft_limit, false, __ATOMIC_RELEASE);
+        return;
+    }
+    if (!g_ft_active && !g_ft_done)
+    {
+        g_ft_fd = open(FRAME_TIME_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        static const char header[] = "seq,kind,mode,generated_per_real,elapsed_ms,delta_us,accepted\n";
+        if (g_ft_fd < 0 || !frame_time_write(header, sizeof(header) - 1u))
+        {
+            if (g_ft_fd >= 0)
+                close(g_ft_fd), g_ft_fd = -1;
+            g_ft_done = true;
+            flog("/data/ps5-worker.txt", "frame-time CSV: could not create %s\n", FRAME_TIME_PATH);
+            return;
+        }
+        g_ft_start_tsc = tsc();
+        g_ft_prev_tsc = 0;
+        __atomic_store_n(&g_ft_head, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ft_tail, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ft_limit, false, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ft_active, true, __ATOMIC_RELEASE);
+        flog("/data/ps5-worker.txt", "frame-time CSV: capturing up to %u seconds -> %s\n", FRAME_TIME_SECONDS,
+             FRAME_TIME_PATH);
+    }
+    if (g_ft_active && (__atomic_load_n(&g_ft_limit, __ATOMIC_ACQUIRE) ||
+                        TSC_NS(g_ft_start_tsc, tsc()) >= (uint64_t)FRAME_TIME_SECONDS * 1000000000ull))
+    {
+        __atomic_store_n(&g_ft_active, false, __ATOMIC_RELEASE);
+        g_ft_done = true;
+    }
+    frame_time_flush();
+    if (g_ft_done && g_ft_fd >= 0)
+    {
+        close(g_ft_fd);
+        g_ft_fd = -1;
+        flog("/data/ps5-worker.txt", "frame-time CSV: capture complete\n");
+    }
+}
+
 /* the live switches, read with the toggle (twice a second): how many generated frames per real one
  * (gens0 = none: the game's own cost alone; gens1 = one), and the gate. A changed count retimes the
  * limiter to (gens + 1) vblanks, never shorter than the game's frame (so OFF keeps the game's own pace, not the
@@ -560,21 +772,26 @@ static void poll_live_switches(void)
 {
     struct stat st;
     menu_poll(); /* the menu's changed values -> the switches read below (they apply at once) */
-    uint32_t want = g_gens_auto;
-    if (sw_on("/data/ps5-fg-gens0"))
-        want = 0;
-    else if (sw_on("/data/ps5-fg-gens1"))
-        want = 1;
-    if (want != g_gens)
+    frame_time_poll(); /* the worker drains the present thread's bounded sample ring */
+    uint32_t mode = FG_MODE_AUTO;
+    if (stat("/data/ps5-fg-gens90", &st) == 0)
+        mode = FG_MODE_40_TO_90;
+    else if (stat("/data/ps5-fg-gens0", &st) == 0)
+        mode = FG_MODE_OFF;
+    else if (stat("/data/ps5-fg-gens1", &st) == 0)
+        mode = FG_MODE_ONE;
+    if (mode != g_gens_mode)
     {
         const uint32_t was = g_gens;
-        g_period_ticks = period_for(want, g_vblank_ticks); /* never faster than the game's frame (game_fps_read) */
-        g_gens = want;
+        g_gens_mode = mode;
+        g_gens = gens_for_seq(__atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE) + 1u);
+        g_period_ticks = period_for_mode(mode);
         g_gens_changes++;
-        if (was == 0 && g_backend)
+        if (was == 0 && g_gens != 0 && g_backend)
             g_backend->Reset();
-        flog("/data/ps5-worker.txt", "live: %u -> %u generated per real frame (limiter %llu ticks = %.2f fps base)\n",
-             was, want, (unsigned long long)g_period_ticks,
+        flog("/data/ps5-worker.txt",
+             "live: frame generation mode %s, next %u generated per real; limiter %llu ticks (%.2f fps base)\n",
+             frame_time_mode_name(mode), (unsigned)g_gens, (unsigned long long)g_period_ticks,
              g_period_ticks ? (double)g_tsc_hz / (double)g_period_ticks : 0.0);
     }
     /* the driver's two live switches (patch_driver_ps5flags.py): no suspend point per submission step, no
@@ -956,7 +1173,9 @@ static void present_now(const present_job &j)
         const uint32_t b = take_buffer(h);
         /* a generated frame is worth 2 vblanks of retrying, no more; the output is GPU-written */
         g_submitted++;
-        if (show(h, b, out, true, (int32_t)j.f.mode, (int64_t)j.f.arg, 2, nullptr))
+        const bool accepted = show(h, b, out, true, (int32_t)j.f.mode, (int64_t)j.f.arg, 2, nullptr);
+        frame_time_record(j.seq, g == 0 ? FT_GEN1 : FT_GEN2, j.gens, accepted);
+        if (accepted)
         {
             g_submit_ok++;
             shown++;
@@ -976,6 +1195,7 @@ static void present_now(const present_job &j)
         const uint32_t b = take_buffer(h);
         int32_t rc = 0;
         (void)show(h, b, j.real, j.real_gpu, (int32_t)j.f.mode, (int64_t)j.f.arg, 30, &rc);
+        frame_time_record(j.seq, FT_REAL, j.gens, rc == 0);
         if (capture)
             capture_image(j.real, j.seq, "real", j.gens, j.target);
         g_last_real_rc = rc;
@@ -1208,6 +1428,7 @@ static void request_counters(void)
 static void worker_frame(const label_slot &f, uint64_t seq, bool first)
 {
     g_flips++;
+    const uint32_t gens = gens_for_seq(seq); /* 40->90: the second generated image belongs to every fourth real frame */
     const int32_t h = (int32_t)f.handle;
     if (!g_stopped)
     {
@@ -1216,7 +1437,6 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
         g_rate_rc = sceVideoOutSetFlipRate(h, 0);
         g_rate_calls++;
     }
-    const uint32_t gens = g_gens;
     const void *src = (const void *)(uintptr_t)game_buf(f.buf);
     /* run 230716: the first frame after arming goes out real-only, straight; LSFG starts its history over */
     if (first || gens == 0 || !g_inline_on || !sceAgcCbNop || !src || !g_backend->FrameMapped() || !g_copy_flag)
@@ -1391,6 +1611,8 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
 {
     if (g_loop_ready && !g_stopped)
     {
+        const uint64_t n = __atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE) + 1u;
+        g_gens = gens_for_seq(n);
         /* our base-rate lock (the handle's flip rate is every vblank while the loop runs) */
         const uint64_t now = tsc();
         if (g_loop_start_tsc == 0)
@@ -1496,7 +1718,6 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
         if (g_stopped)
             return ((fn6)g_orig_setflip)(a, b, c, d, e, f);
         /* the label instead of the flip, unless the worker is too far behind to take more */
-        const uint64_t n = g_flip_seq + 1;
         if (n - g_worker_done < FLIP_RING - 2)
         {
             uint32_t *const flush = sceAgcCbReleaseMem((void *)a, 45, 12, 1, 0, nullptr, 0, 0, 0, 1, 0, 0);

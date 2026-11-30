@@ -131,11 +131,21 @@ Circle goes back a page (and closes the menu on the main page); the game gets no
 one or more of the `/data/ps5-fg-*` switches, written at once and kept for the next launch; a row whose switches were
 set by hand to a mix no value stands for shows OTHER / MIXED and leaves them alone until it is changed. Three pages,
 each showing only the rows that apply now:
-- **Main:** Preset, Mode (`40→120`, `60→120`, `30→60`, `UNLOCKED`, `OFF`: frame generation, the frame-rate patch and
+- **Main:** Preset, Mode (`40→120`, `40→90`, `60→120`, `30→60`, `UNLOCKED`, `OFF`: frame generation, the frame-rate patch and
   120 Hz output in one row; the frame rate applies at the next launch), Generator, Sharpness (RCAS), Color & contrast.
 - **Tuning:** HUD (`DETECT` / `ALWAYS` / `SOFT`), Scene changes (menus, pauses and camera cuts: `REAL` / `BLEND`),
   Character guard, LSFG flow scale and LSFG in HDR (with LSFG), and **Save as preset**.
-- **Game patches:** Overlay (`STATS`, the game's own FPS counter, or both), Motion blur, Skip intro logos, Your XML patches.
+- **Game patches:** Overlay (`STATS`, the game's own FPS counter, or both), Internal resolution (`STOCK`/`50%`), Motion blur,
+  Frame-time CSV (`OFF`/`60 s`), Skip intro logos, Your XML patches.
+
+**40 → 90 mode** uses a 40 fps game cadence at 120 Hz and a repeating 1,1,1,2 generated-frame schedule. It averages
+about 90 presented frames per second, with uneven 16.7/8.3 ms intervals. It is selected in the menu's Mode row and
+uses the same 120 Hz output path as 40 → 120. **Internal resolution** exposes the checked 50% game patch in that same
+menu page; like other game patches, it applies at the next launch.
+
+**Frame-time CSV** is opt-in from Game patches. It records VideoOut submission-return timestamps for up to 60 seconds
+to `/data/ps5-frame-time.csv`; this measures when submissions return, not panel scanout. The present thread only
+queues samples, and the worker writes them in batches.
 
 **Presets** set the frame-generation and picture rows together (Mode, Generator, Sharpness, Color, Motion blur, HUD,
 Scene changes, Character guard, LSFG flow scale), never the overlay, skip intro or your XML patches. Four are built in
@@ -147,7 +157,7 @@ and **LIGHT** (LSFG at half flow, no sharpening). Your own are `.txt` files of `
 
 ```
 name=Night drive
-mode=40-120          # 40-120 | 60-120 | 30-60 | unlocked | off
+mode=40-120          # 40-120 | 40-90 | 60-120 | 30-60 | unlocked | off
 generator=fsr3       # motion | lsfg | fsr3 | hybrid
 sharpness=med        # off | low | med | high
 color=cinema         # off | subtle | vivid | cinema

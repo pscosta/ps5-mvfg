@@ -326,10 +326,10 @@ struct mp_key
 {
     const char *key;
     int id;
-    const char *names[5];
+    const char *names[6];
 };
 static const mp_key MP_KEYS[] = {
-    {"mode", IT_MODE, {"40-120", "60-120", "30-60", "unlocked", "off"}},
+    {"mode", IT_MODE, {"40-120", "40-90", "60-120", "30-60", "unlocked", "off"}},
     {"generator", IT_GEN, {"motion", "lsfg", "fsr3", "hybrid", nullptr}},
     {"sharpness", IT_RCAS, {"off", "low", "med", "high", nullptr}},
     {"color", IT_COLOR, {"off", "subtle", "vivid", "cinema", nullptr}},
@@ -578,7 +578,7 @@ static bool mp_parse(const char *file, mp_preset &p)
                 ki = k;
         if (ki >= 0)
         {
-            for (int j = 0; j < 5 && vi < 0; j++)
+            for (int j = 0; j < 6 && vi < 0; j++)
                 if (MP_KEYS[ki].names[j] && strcmp(lv, MP_KEYS[ki].names[j]) == 0)
                     vi = j;
             if (vi < 0 && strcmp(lv, "auto") == 0)
@@ -652,7 +652,7 @@ static void mp_save(void)
     for (int k = 0; k < MP_NKEYS && o < (int)sizeof(text); k++)
     {
         const int id = MP_KEYS[k].id, v = g_ival[id];
-        if (v < 0 || v >= MD_IT[id].nvals || v >= 5 || !MP_KEYS[k].names[v]) /* OTHER / MIXED: left out */
+        if (v < 0 || v >= MD_IT[id].nvals || v >= 6 || !MP_KEYS[k].names[v]) /* OTHER / MIXED: left out */
             continue;
         o += snprintf(text + o, sizeof(text) - (size_t)o, "%s=%s\n", MP_KEYS[k].key, MP_KEYS[k].names[v]);
         p.v[id] = (int8_t)v;
@@ -685,6 +685,8 @@ static int menu_mode_from_switches(void)
     const int g = flag_on("gens0") ? 2 : flag_on("gens1") ? 1 : 0;
     const int fps = flag_on("patch-fps-unlock") ? 1 : flag_on("patch-fps-40") ? 2 : flag_on("patch-fps-full") ? 3 : 0;
     const bool hz = flag_on("patch-120hz");
+    if (flag_on("gens90") && hz && (fps == 0 || fps == 2))
+        return MODE_40_90;
     if (g == 0 && hz && (fps == 0 || fps == 2)) /* no frame-rate patch with 120 Hz: the payload's 40 LOCK */
         return MODE_40_120;
     if (g == 1 && hz && fps == 3)
@@ -701,7 +703,8 @@ static int menu_mode_from_switches(void)
 static bool menu_hz_wanted(void)
 {
     const int m = g_ival[IT_MODE];
-    return m == MODE_OTHER ? flag_on("patch-120hz") : m == MODE_40_120 || m == MODE_60_120;
+    return m == MODE_OTHER ? flag_on("patch-120hz")
+                           : m == MODE_40_120 || m == MODE_40_90 || m == MODE_60_120;
 }
 /* the rows' values from the switches as they are */
 static void menu_read_switches(void)
@@ -725,6 +728,8 @@ static void menu_read_switches(void)
     g_ival[IT_OVERLAY] = (flag_on("stats") ? OVL_STATS : 0) | (flag_on("patch-fpscounter") ? OVL_GAME : 0);
     g_ival[IT_BLUR] = flag_on("patch-noblur") ? BLUR_OFF : BLUR_ON;
     g_ival[IT_SKIPINTRO] = flag_on("patch-skipintro") ? 1 : 0;
+    g_ival[IT_RES50] = flag_on("patch-res50") ? 1 : 0;
+    g_ival[IT_FRAMELOG] = flag_on("frame-time") ? 1 : 0;
     mp_load_user();
 }
 /* the worker: the switches from the rows' values (a row showing OTHER / MIXED leaves its switches alone) */
@@ -737,10 +742,11 @@ static void menu_write_switches(void)
          * patch of the player's own XML is on (native/one/patches.inc) */
         flag_set("gens0", mode == MODE_UNLOCKED || mode == MODE_OFF);
         flag_set("gens1", mode == MODE_60_120);
+        flag_set("gens90", mode == MODE_40_90);
         flag_set("patch-fps-unlock", mode == MODE_UNLOCKED);
         flag_set("patch-fps-40", false);
         flag_set("patch-fps-full", mode == MODE_60_120);
-        flag_set("patch-120hz", mode == MODE_40_120 || mode == MODE_60_120);
+        flag_set("patch-120hz", mode == MODE_40_120 || mode == MODE_40_90 || mode == MODE_60_120);
     }
     const int gen = g_ival[IT_GEN];
 #if G6_FSR3
@@ -780,6 +786,8 @@ static void menu_write_switches(void)
     flag_set("patch-fpscounter", (g_ival[IT_OVERLAY] & OVL_GAME) != 0);
     flag_set("patch-noblur", g_ival[IT_BLUR] == BLUR_OFF);
     flag_set("patch-skipintro", g_ival[IT_SKIPINTRO] == 1);
+    flag_set("patch-res50", g_ival[IT_RES50] == 1);
+    flag_set("frame-time", g_ival[IT_FRAMELOG] == 1);
     /* the players' own XML patches (page 3): applied at the next launch (native/one/user_patches.inc) */
     for (int k = 0; k < g_mx_n; k++)
         if (g_mx[k].usable)

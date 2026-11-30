@@ -61,6 +61,8 @@ enum
     IT_OVERLAY, /* game patches */
     IT_BLUR,
     IT_SKIPINTRO,
+    IT_RES50,
+    IT_FRAMELOG,
     IT_XML, /* -> the players' own XML patches */
     IT_COUNT
 };
@@ -69,6 +71,7 @@ enum
 enum
 {
     MODE_40_120,
+    MODE_40_90,
     MODE_60_120,
     MODE_30_60,
     MODE_UNLOCKED,
@@ -126,14 +129,14 @@ struct md_item
 static const char *const MD_GEN_NAMES[4] = {"MOTION", "LSFG", "FSR3", "HYBRID"};
 static const md_item MD_IT[IT_COUNT] = {
     {"★", "Preset", 0, {}, ""}, /* values and help from md_state: the built-in presets and the players' own */
-    {"⚡", "Mode", 5, {"40→120", "60→120", "30→60", "UNLOCKED", "OFF", "OTHER"}, ""}, /* help: MD_MODE_HELP */
+    {"⚡", "Mode", 6, {"40→120", "40→90", "60→120", "30→60", "UNLOCKED", "OFF", "OTHER"}, ""}, /* help: MD_MODE_HELP */
     {"✦", "Generator", G6_FSR3 ? 4 : 2, {"MOTION", "LSFG", "FSR3", "HYBRID"}, ""},  /* help: MD_GEN_HELP */
     {"◈", "Sharpness", 4, {"OFF", "LOW", "MED", "HIGH"},
      "FidelityFX RCAS sharpening on real & generated frames.\nSkips HUD elements. Applies at once (SDR + HDR)."},
     {"☀", "Color & contrast", 4, {"OFF", "SUBTLE", "VIVID", "CINEMA"},
      "Vibrance & highlight-safe contrast in the RCAS pass.\nApplies at once (SDR + HDR; free when RCAS is on)."},
     {"☰", "Tuning", 0, {}, "The HUD, scene changes, the character guard, LSFG’s\nsettings - and saving your own preset."},
-    {"⚙", "Game patches", 0, {}, "The stats overlay, motion blur, skip intro and your own\nXML patches: no PS Patch System needed."},
+    {"⚙", "Game patches", 0, {}, "The stats overlay, internal resolution, motion blur,\nframe-time CSV, skip intro and your XML patches."},
     {"▣", "HUD", 3, {"DETECT", "ALWAYS", "SOFT", "OTHER"}, ""}, /* help: MD_HUD_HELP */
     {"✂", "Scene changes", 2, {"REAL", "BLEND", "MIXED"},
      "Menus, pauses and camera cuts: REAL shows the real\nframe, BLEND generates frames across them anyway."},
@@ -148,12 +151,17 @@ static const md_item MD_IT[IT_COUNT] = {
     {"≈", "Motion blur", 2, {"ON", "OFF"}, "OFF: no blur smearing the generated frames.\nApplies at the next launch."},
     {"⇥", "Skip intro logos", 2, {"OFF", "ON"},
      "Skips the logo movie at startup (ZiZc3’s patch).\nApplies at the next launch."},
+    {"◩", "Internal resolution", 2, {"STOCK", "50%"},
+     "Sets GTA VI's internal resolution scale to 50%.\nApplies at the next launch."},
+    {"◷", "Frame-time CSV", 2, {"OFF", "60 s"},
+     "Records VideoOut submission-return intervals to\n/data/ps5-frame-time.csv for up to 60 seconds."},
     {"◈", "Your XML patches", 0, {},
      "Your own patches in the PS Patch System's XML format,\nfrom /data/ps5-fg-patches/ or its xml_prospero folder."},
 };
 /* the help of the rows whose values differ most: one a value */
-static const char *const MD_MODE_HELP[6] = {
+static const char *const MD_MODE_HELP[7] = {
     "40 real fps, 2 generated after each: 120 Hz output.\nA 120 Hz screen. The frame rate: at the next launch.",
+    "40 fps base, 1,1,1,2 generated-frame cadence: about\n90 fps average at 120 Hz; frame times vary.",
     "60 real fps, 1 generated after each: 120 Hz output. A\n120 Hz screen; dips in busy places. Rate: next launch.",
     "The game’s own 30 fps, 1 generated after each: 60 Hz.\nAny screen. The frame rate: at the next launch.",
     "No 30 fps cap and no frame generation: real frames\nonly, as fast as the game runs. At the next launch.",
@@ -220,7 +228,7 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
 static void md_build_pages(const md_state &s)
 {
     static const int MAIN[] = {IT_PRESET, IT_MODE, IT_GEN, IT_RCAS, IT_COLOR, IT_TUNING, IT_PATCHES};
-    static const int PATCHES[] = {IT_OVERLAY, IT_BLUR, IT_SKIPINTRO, IT_XML};
+    static const int PATCHES[] = {IT_OVERLAY, IT_RES50, IT_BLUR, IT_FRAMELOG, IT_SKIPINTRO, IT_XML};
     const int gen = s.v[IT_GEN];
     int tuning[MD_MAX_ITEMS], n = 0;
     tuning[n++] = IT_HUD;
