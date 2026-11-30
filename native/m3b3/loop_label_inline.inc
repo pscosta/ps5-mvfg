@@ -54,8 +54,8 @@ static volatile uint64_t g_chain_gate = 0; /* the last seq whose chain is submit
  * and only cost the game 12 ms per try; the directory /data/ps5-fg-gate turns it on (polled live) */
 static volatile bool g_gate_on = false;
 static bool g_gate_wanted = false;
-/* the live generation count: /data/ps5-fg-gens0|gens1 override measure_refresh's choice (g_gens_auto) */
-static uint32_t g_gens_auto = 1;
+/* generation count selected at startup from the active PS Patch profile */
+static uint32_t g_gens_selected = 1;
 static uint64_t g_gens_changes = 0;
 extern "C" void ps5vk_ps5_set_flags(VkDevice device, uint32_t flags); /* patch_driver_ps5flags.py */
 static uint32_t g_driver_flags = 0;
@@ -199,7 +199,7 @@ static bool show(int32_t handle, uint32_t b, const void *src, bool gpu_src, int3
 }
 
 /* ---- before arming: how fast is the display? (the game's handle, from m2inj's struct) ---- */
-static void measure_refresh(int32_t handle)
+static void measure_refresh(int32_t handle, uint32_t selected_gens)
 {
     uint64_t t[10] = {0};
     int32_t rc = 0;
@@ -213,21 +213,17 @@ static void measure_refresh(int32_t handle)
     g_refresh_rc = rc;
     const uint64_t vb = (t[9] - t[1]) / 8; /* the first wait lands at a random point of a vblank */
     const double hz = vb ? (double)g_tsc_hz / (double)vb : 0.0;
-    uint32_t gens = 1;
+    uint32_t refresh_gens = 1;
     if (rc == 0 && hz > 20.0 && hz < 300.0)
     {
-        gens = hz >= 100.0 ? 2u : 1u;
+        refresh_gens = hz >= 100.0 ? 2u : 1u;
         g_vblank_ticks = vb;
-        g_period_ticks = vb * (gens + 1);
     }
-    /* the owner can force one generated frame at 120 Hz (e.g. 60 fps base): the file's existence */
-    {
-        struct stat st;
-        if (stat("/data/ps5-fg-x2", &st) == 0)
-            gens = 1, g_period_ticks = g_vblank_ticks * 2;
-    }
+    const uint32_t gens = (selected_gens == 1u || selected_gens == 2u) ? selected_gens : refresh_gens;
+    if (g_vblank_ticks)
+        g_period_ticks = g_vblank_ticks * (gens + 1);
     g_gens = gens;
-    g_gens_auto = gens;
+    g_gens_selected = gens;
     g_game_flip_rate = (int32_t)gens; /* the game's own rate for this base: interval gens + 1 */
     flog("/data/ps5-worker.txt",
          "refresh: handle %d wait rc 0x%08x vblank %.3f ms (%.2f Hz) -> %u generated per real frame, base %.2f fps, "
@@ -245,18 +241,11 @@ static bool fg_wanted(void)
     return stat(FG_OFF_FLAG, &st) != 0;
 }
 
-/* the live switches, read with the toggle (twice a second): how many generated frames per real one
- * (gens0 = none: the game's own cost alone; gens1 = one), and the gate. A changed count retimes the
- * limiter to (gens + 1) vblanks; going from none back to some restarts LSFG's history (Reset), so it
- * never interpolates across the frames it skipped. */
+/* Live non-mode switches. The frame-generation count is fixed at startup from the selected patch profile. */
 static void poll_live_switches(void)
 {
     struct stat st;
-    uint32_t want = g_gens_auto;
-    if (stat("/data/ps5-fg-gens0", &st) == 0)
-        want = 0;
-    else if (stat("/data/ps5-fg-gens1", &st) == 0)
-        want = 1;
+    uint32_t want = g_gens_selected;
     if (want != g_gens)
     {
         const uint32_t was = g_gens;
@@ -488,6 +477,71 @@ static uint64_t g_inline_calls = 0, g_inline_misses = 0, g_inline_bad = 0, g_bui
 static uint64_t g_marker_timeouts = 0, g_marker_wait_ns = 0;
 static int64_t g_nop_delta = 0; /* what sceAgcCbNop moved the write pointer by, the first time */
 
+#if G6_MVFG
+/* Snapshot block labels follow the rendered frame, not a worker guess. */
+static volatile uint64_t g_flip_cb = 0;
+static uint64_t g_snap_ahead = 0, g_snap_resyncs = 0;
+static uint32_t g_snap_ahead_run = 0;
+static void mv_snap_resync(void)
+{
+    g_snap_last_seq = __atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE);
+    g_snap_ahead_run = 0;
+    ++g_snap_resyncs;
+}
+static void mv_apply_snap_insert(bool cut)
+{
+    const int set = __atomic_load_n(&g_snap_set, __ATOMIC_ACQUIRE);
+    if (!g_fg_on || !g_snap_on || g_snap_user_off || set < 0 || !sceAgcCbNop || !g_fg_tags_cpu || g_stopped)
+        return;
+    uint64_t fsb = 0;
+    __asm__ volatile("mov %%fs:0, %0" : "=r"(fsb));
+    if (!mv_plausible(fsb))
+        return;
+    const uint64_t ctx = *(const volatile uint64_t *)(uintptr_t)(fsb - 0x28);
+    if (!mv_plausible(ctx))
+        return;
+    void *const cb = (void *)(uintptr_t)(ctx + 0x12610);
+    agc_cb_head *const c = (agc_cb_head *)cb;
+    if (c->bottom > c->up || c->up > c->down || !c->up)
+    {
+        ++g_snap_bad;
+        return;
+    }
+    if ((uint64_t)(uintptr_t)cb == g_flip_cb)
+        ++g_snap_samecb;
+    uint64_t frame = __atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE) + 1;
+    if (g_snap_last_seq != 0 && frame <= g_snap_last_seq)
+    {
+        if (++g_snap_ahead_run >= 4)
+            mv_snap_resync();
+        else
+        {
+            frame = g_snap_last_seq + 1;
+            ++g_snap_ahead;
+        }
+    }
+    else
+        g_snap_ahead_run = 0;
+    const uint32_t slot = (uint32_t)(frame % 3u);
+    fg_snap_blk &blk = g_snapblk[set][slot];
+    g_fg_tags_cpu[12 + slot] = (uint32_t)frame | (cut ? 0x40000000u : 0u);
+    ps5vk_flush_cpu_cache((const void *)(g_fg_tags_cpu + 12 + slot), 4);
+    uint32_t *const p = sceAgcCbNop(cb, blk.n);
+    const int64_t delta = p ? (int64_t)(c->up - p) : -1;
+    if (!p || blk.n == 0 || (delta != (int64_t)blk.n && delta != (int64_t)blk.n + 1))
+    {
+        g_snap_on = false;
+        ++g_snap_bad;
+        return;
+    }
+    memcpy(p, blk.buf, (size_t)blk.n * sizeof(uint32_t));
+    if (delta == (int64_t)blk.n + 1)
+        p[blk.n] = 0xffff1000u;
+    g_snap_last_seq = frame;
+    ++g_snap_inserted;
+}
+#endif
+
 static void raise_copy_flag(uint64_t seq)
 {
     if (!g_copy_flag)
@@ -564,6 +618,12 @@ static void inline_counters_append(void)
          (unsigned long long)g_fg_call_hist[2], (unsigned long long)g_fg_call_hist[3], g_fg_cut_on ? "on" : "OFF",
          (unsigned long long)g_mv_cuts, (unsigned long long)g_mv_cuts_flag, (unsigned long long)g_mv_cuts_fov,
          (unsigned long long)g_fg_cut_blocks);
+    flog("/data/ps5-lsfg-run.txt",
+         "mvfg snapshot: %s | inserted %llu (ahead %llu, resyncs %llu, same flip cb %llu) bad %llu rebuilds %llu build_fails %llu set %d\n",
+         g_snap_on && !g_snap_user_off ? "at upscaler" : "at flip", (unsigned long long)g_snap_inserted,
+         (unsigned long long)g_snap_ahead, (unsigned long long)g_snap_resyncs, (unsigned long long)g_snap_samecb,
+         (unsigned long long)g_snap_bad, (unsigned long long)g_snap_rebuilds,
+         (unsigned long long)g_snap_build_fails, (int)g_snap_set);
 #endif
 }
 
@@ -1060,6 +1120,9 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
             if (done)
             {
                 /* frame n-1's chain, inline in the game's DCB after frame n's label (item 42) */
+#if G6_MVFG
+                g_flip_cb = (uint64_t)(uintptr_t)a;
+#endif
                 inline_chain_into((void *)a, done, g_flip_seq);
                 label_slot *const slot = &g_lslots[n % FLIP_RING];
                 slot->handle = b;

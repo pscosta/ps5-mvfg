@@ -309,7 +309,7 @@ static int decode_id(const char *s) {
     return v;
 }
 
-int main(void) {
+int main(uint32_t framegen_gens) {
     signal(SIGPIPE, SIG_IGN); /* a dropped 9021 client must not kill the loader mid-run */
     out("m3b2c: load a real SCE module (with imports) into the game and resolve its imports\n");
     raise_rights();
@@ -516,6 +516,7 @@ dyn_done:
 #define M3B3C_SF_POOL_BYTES 0x50000000ULL
 #endif
     s.pool_bytes = M3B3C_SF_POOL_BYTES;
+    s.framegen_gens = framegen_gens;
     /* the module writes its own marker; open/write/close fn pointers are not used by module_start */
     s.fn_open = 0;
     s.fn_write = 0;

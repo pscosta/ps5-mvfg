@@ -2141,9 +2141,9 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
         flog("/data/ps5-worker.txt", "tsc %llu Hz (kernel %llu): limiter period %llu ticks\n",
              (unsigned long long)g_tsc_hz, (unsigned long long)hz, (unsigned long long)g_period_ticks);
 #if G6_MULTIGEN
-        /* 40->120: 120 Hz -> 2 generated per real at a 40 fps base, 60 Hz -> 1 at 30 (loop_label_multi.inc) */
+        /* Generation count comes from the selected PS Patch profile (shared through alloc_shared). */
         if (g_reg_handle >= 0)
-            measure_refresh(g_reg_handle);
+            measure_refresh(g_reg_handle, sh ? (uint32_t)sh->framegen_gens : 0u);
         else
             flog("/data/ps5-worker.txt", "refresh: no game handle in m2inj's struct -> 1 generated per real, 30 fps\n");
 #endif

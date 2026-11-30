@@ -79,4 +79,5 @@ struct alloc_shared {
     uint64_t first_avail_size;
     uint64_t first_avail_phys;
     uint64_t first_probe_done;
+    uint64_t framegen_gens; /* 1 or 2, selected from the active PS Patch profile; 0 = display-refresh fallback */
 };

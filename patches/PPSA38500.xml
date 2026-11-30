@@ -5,23 +5,6 @@
     <ID>PPSA29660</ID>
     <ID>PPSA38500</ID>
   </TitleID>
-  <Metadata Title="the game" Name="60 FPS" Note="Criminal's original. Requires 120 HZ screen and 120 HZ forced on in settings menu of PS Patch System." Author="Criminal" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
-    <PatchList>
-      <Line Type="bytes" Address="0x045ec831" Value="9090909090909090" />
-      <Line Type="bytes" Address="0x04373ef3" Value="9090909090909090" />
-      <Line Type="bytes" Address="0x0afab4a0" Value="3ec3ae39" />
-    </PatchList>
-  </Metadata>
-  <Metadata Title="the game" Name="Full refresh (60 Hz: 60 cap, 120 Hz: uncapped)" Note="Untested. Flip rate 0 instead of 1: caps at the screen refresh. 60 Hz screen = 60 without forcing 120 Hz; 120 HZ forced = no cap below 120, use with VRR (Apply to Unsupported Games). Enable only one the game patch." Author="Criminal + flip-rate edit" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
-    <PatchList>
-      <Line Type="bytes" Address="0x045ec831" Value="9090909090909090" />
-      <Line Type="bytes" Address="0x04373ef3" Value="9090909090909090" />
-      <Line Type="bytes" Address="0x0afab4a0" Value="3ec3ae39" />
-      <Line Type="bytes" Address="0x048a3300" Value="be000000004531f690909090" />
-      <Line Type="bytes" Address="0x0891c8a8" Value="be000000004531f690909090" />
-      <Line Type="bytes" Address="0x08922321" Value="be000000004531ff9090909090" />
-    </PatchList>
-  </Metadata>
   <Metadata Title="the game" Name="PSSR off (frame generation on backports that keep PSSR)" Note="Makes the game use its non-PSSR upscaler, as the 13.00 backport does: the frame generation reads its motion vectors there. Needed on 11.60 backports that leave the PSSR check alone. Can be combined with one FPS patch." Author="ps5-mvfg" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
     <PatchList>
       <Line Type="bytes" Address="0x09367550" Value="31c0c3" />
@@ -50,7 +33,7 @@
       <Line Type="bytes" Address="0x01b51e92" Value="e8e975810790909090909090909090909090" />
     </PatchList>
   </Metadata>
-  <Metadata Title="the game" Name="Locked 40 FPS (120 Hz)" Note="Untested. Flip rate 2 with 120 HZ forced: every 3rd vblank = even 40 fps. Enable only one the game patch." Author="Criminal + flip-rate edit" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+  <Metadata Title="the game" Name="Framegen | 40 to 120 | stock internal" Note="Internal/output: stock game settings. Game cap: 40 FPS. Framegen: 2 generated per real (3x total); target: 120 FPS at 120 Hz. Observed on a Base PS5, FW 13.60: 85–95 FPS average." Author="Local tested integration" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin" ImageBase="0x00400000">
     <PatchList>
       <Line Type="bytes" Address="0x045ec831" Value="9090909090909090" />
       <Line Type="bytes" Address="0x04373ef3" Value="9090909090909090" />
@@ -59,5 +42,20 @@
       <Line Type="bytes" Address="0x0891c8a8" Value="be020000004531f690909090" />
       <Line Type="bytes" Address="0x08922321" Value="be020000004531ff9090909090" />
     </PatchList>
+  </Metadata>
+  <Metadata Title="the game" Name="Framegen | 40 to 120 | 50% internal" Note="Internal: about 50% (1920x1080 relative to a 4K scale reference); output: stock. Game cap: 40 FPS. Framegen: 2 generated per real (3x total); target: 120 FPS at 120 Hz. Observed solid 120 FPS on a Base PS5, FW 13.60; the upscaler-time snapshot fix removed the sprinkler artifacts in testing." Author="Local tested integration" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin" ImageBase="0x00400000">
+    <PatchList>
+      <Line Type="bytes" Address="0x045ec831" Value="9090909090909090" />
+      <Line Type="bytes" Address="0x04373ef3" Value="9090909090909090" />
+      <Line Type="bytes" Address="0x0afab4a0" Value="3ec3ae39" />
+      <Line Type="bytes" Address="0x048a3300" Value="be020000004531f690909090" />
+      <Line Type="bytes" Address="0x0891c8a8" Value="be020000004531f690909090" />
+      <Line Type="bytes" Address="0x08922321" Value="be020000004531ff9090909090" />
+      <Line Type="bytes" Address="0x066eadc0" Value="B89607003F898790000000898794000000C3" />
+      <Line Type="bytes" Address="0x066e6bc5" Value="B89607003FC5F96EC0EB37" />
+    </PatchList>
+  </Metadata>
+  <Metadata Title="the game" Name="Framegen | 30 to 60 | native internal" Note="Internal/output: stock game settings. Game cap: stock 30 FPS. Framegen: 1 generated per real (2x total); target: 60 FPS at 120 Hz. Observed 55–65 FPS with little lag on a Base PS5, FW 13.60. Select this alone; keep the 40 FPS profiles disabled." Author="Local tested integration" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin" ImageBase="0x00400000">
+    <PatchList />
   </Metadata>
 </Patch>

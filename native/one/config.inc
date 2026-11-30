@@ -164,9 +164,8 @@ static void cfg_write_default_ini(void) {
         "# close_fix: 0 | 1  (clean game exit patch at +0x65742c0)\n"
         "close_fix = 0\n"
         "\n"
-        "# gens: auto | 0 | 1 | 2  (auto = 2 generated frames at 120Hz for 40->120, 1 at 60Hz for 30->60)\n"
-        "gens = auto\n"
-        "x2 = 0\n"
+        "# Frame generation ratio is selected from the active PS Patch profile by the payload.\n"
+        "# Legacy gens/x2 settings are ignored.\n"
         "\n"
         "# hdr: auto | on | off  (auto-detects 10-bit 2:10:10:10 vs 8-bit buffers)\n"
         "hdr = auto\n"
@@ -367,9 +366,6 @@ static void config_load_and_apply(void) {
     sync_flag_dir("/data/ps5-fg-mvfgonly", g_cfg.use_mvfg_only);
     sync_flag_dir("/data/ps5-fg-force-lsfg", g_cfg.engine == CFG_ENG_LSFG);
     sync_flag_dir("/data/ps5-fg-mvfg", g_cfg.use_mvfg_only || g_cfg.engine == CFG_ENG_MVFG);
-    sync_flag_dir("/data/ps5-fg-gens0", g_cfg.gens == 0);
-    sync_flag_dir("/data/ps5-fg-gens1", g_cfg.gens == 1);
-    sync_flag_dir("/data/ps5-fg-x2", g_cfg.x2 != 0);
     sync_flag_dir("/data/ps5-fg-hdr", g_cfg.hdr == 1);
     sync_flag_dir("/data/ps5-fg-sdr", g_cfg.hdr == 0);
     sync_flag_dir("/data/ps5-fg-nohudmask", g_cfg.hud_mask == 0);

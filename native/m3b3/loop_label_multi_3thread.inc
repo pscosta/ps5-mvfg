@@ -54,8 +54,8 @@ static volatile uint64_t g_chain_gate = 0; /* the last seq whose chain is submit
  * and only cost the game 12 ms per try; the directory /data/ps5-fg-gate turns it on (polled live) */
 static volatile bool g_gate_on = false;
 static bool g_gate_wanted = false;
-/* the live generation count: /data/ps5-fg-gens0|gens1 override measure_refresh's choice (g_gens_auto) */
-static uint32_t g_gens_auto = 1;
+/* generation count selected at startup from the active PS Patch profile */
+static uint32_t g_gens_selected = 1;
 static uint64_t g_gens_changes = 0;
 extern "C" void ps5vk_ps5_set_flags(VkDevice device, uint32_t flags); /* patch_driver_ps5flags.py */
 static uint32_t g_driver_flags = 0;
@@ -168,7 +168,7 @@ static bool show(int32_t handle, uint32_t b, const void *src, bool gpu_src, int3
 }
 
 /* ---- before arming: how fast is the display? (the game's handle, from m2inj's struct) ---- */
-static void measure_refresh(int32_t handle)
+static void measure_refresh(int32_t handle, uint32_t selected_gens)
 {
     uint64_t t[10] = {0};
     int32_t rc = 0;
@@ -182,21 +182,17 @@ static void measure_refresh(int32_t handle)
     g_refresh_rc = rc;
     const uint64_t vb = (t[9] - t[1]) / 8; /* the first wait lands at a random point of a vblank */
     const double hz = vb ? (double)g_tsc_hz / (double)vb : 0.0;
-    uint32_t gens = 1;
+    uint32_t refresh_gens = 1;
     if (rc == 0 && hz > 20.0 && hz < 300.0)
     {
-        gens = hz >= 100.0 ? 2u : 1u;
+        refresh_gens = hz >= 100.0 ? 2u : 1u;
         g_vblank_ticks = vb;
-        g_period_ticks = vb * (gens + 1);
     }
-    /* the owner can force one generated frame at 120 Hz (e.g. 60 fps base): the file's existence */
-    {
-        struct stat st;
-        if (stat("/data/ps5-fg-x2", &st) == 0)
-            gens = 1, g_period_ticks = g_vblank_ticks * 2;
-    }
+    const uint32_t gens = (selected_gens == 1u || selected_gens == 2u) ? selected_gens : refresh_gens;
+    if (g_vblank_ticks)
+        g_period_ticks = g_vblank_ticks * (gens + 1);
     g_gens = gens;
-    g_gens_auto = gens;
+    g_gens_selected = gens;
     g_game_flip_rate = (int32_t)gens; /* the game's own rate for this base: interval gens + 1 */
     flog("/data/ps5-worker.txt",
          "refresh: handle %d wait rc 0x%08x vblank %.3f ms (%.2f Hz) -> %u generated per real frame, base %.2f fps, "
@@ -214,18 +210,11 @@ static bool fg_wanted(void)
     return stat(FG_OFF_FLAG, &st) != 0;
 }
 
-/* the live switches, read with the toggle (twice a second): how many generated frames per real one
- * (gens0 = none: the game's own cost alone; gens1 = one), and the gate. A changed count retimes the
- * limiter to (gens + 1) vblanks; going from none back to some restarts LSFG's history (Reset), so it
- * never interpolates across the frames it skipped. */
+/* Live non-mode switches. The frame-generation count is fixed at startup from the selected patch profile. */
 static void poll_live_switches(void)
 {
     struct stat st;
-    uint32_t want = g_gens_auto;
-    if (stat("/data/ps5-fg-gens0", &st) == 0)
-        want = 0;
-    else if (stat("/data/ps5-fg-gens1", &st) == 0)
-        want = 1;
+    uint32_t want = g_gens_selected;
     if (want != g_gens)
     {
         const uint32_t was = g_gens;

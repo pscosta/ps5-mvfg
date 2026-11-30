@@ -33,7 +33,7 @@
 #include "alloc_shared.h"
 
 int m2inj_main(void);
-int m3b3c_main(void);
+int m3b3c_main(uint32_t framegen_gens);
 
 #define TITLE_ID "PPSA38500"
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
@@ -218,6 +218,31 @@ static void watch_registrations(pid_t pid, uintptr_t base, const char *when) {
 #include "config.inc"
 #include "checks.inc"
 
+/* PS Patch System's optional ImageBase defaults to 0x00400000. These two NOP sites are
+ * written by both local 40->120 entries; stock 30 FPS leaves their original instructions intact. */
+static uint32_t framegen_gens_from_game_patch(pid_t pid, uintptr_t mapbase) {
+    static const uint8_t nop8[8] = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+    uint8_t a[8], b[8];
+    const uintptr_t a_addr = mapbase + (uintptr_t)(0x045ec831u - 0x00400000u);
+    const uintptr_t b_addr = mapbase + (uintptr_t)(0x04373ef3u - 0x00400000u);
+    if (rd(pid, a_addr, a, sizeof(a)) != 0 || rd(pid, b_addr, b, sizeof(b)) != 0) {
+        out("PS Patch mode detection failed to read the 40 FPS signature sites\n");
+        return UINT32_MAX;
+    }
+    const int a_40 = memcmp(a, nop8, sizeof(a)) == 0;
+    const int b_40 = memcmp(b, nop8, sizeof(b)) == 0;
+    if (a_40 && b_40) {
+        out("PS Patch mode: 40 FPS signature found -> 2 generated frames per real (40->120 at 120 Hz)\n");
+        return 2;
+    }
+    if (!a_40 && !b_40) {
+        out("PS Patch mode: 40 FPS signature absent -> 1 generated frame per real (stock 30->60 at 120 Hz)\n");
+        return 1;
+    }
+    out("PS Patch mode detection found a partial 40 FPS patch; refusing to load frame generation\n");
+    return UINT32_MAX;
+}
+
 #if !ONE_60 && !ONE_CONTROL
 #include "inputs_report.inc"
 #endif
@@ -356,6 +381,11 @@ int main(void) {
             "only be added at launch). Nothing done.\nps5-fg: done\n");
         return 1;
     }
+    /* Retire the old manual generation markers only after confirming no game is running; older payloads
+     * read these live and would otherwise change mode mid-session. The current module gets its mode directly. */
+    sync_flag_dir("/data/ps5-fg-gens0", 0);
+    sync_flag_dir("/data/ps5-fg-gens1", 0);
+    sync_flag_dir("/data/ps5-fg-x2", 0);
     const int m2 = m2inj_main();
     if (m2 == 2) {
         out("This is not the game build this was made for (see the game check above): nothing was written into the "
@@ -406,8 +436,13 @@ int main(void) {
         out("control: the game is %s\nps5-fg: done\n", proc_stopped(pid) >= 0 ? "still running" : "gone");
         return 0;
     }
+    const uint32_t framegen_gens = framegen_gens_from_game_patch(pid, base);
+    if (framegen_gens == UINT32_MAX) {
+        out("Select exactly one of the supported 30 FPS or 40 FPS PS Patch profiles, then relaunch.\nps5-fg: done\n");
+        return 1;
+    }
     watch_registrations(pid, base, "before the module load");
-    const int r = m3b3c_main();
+    const int r = m3b3c_main(framegen_gens);
     watch_registrations(pid, base, "during the module load");
 #if !ONE_60 /* the 30->60 module has no apply hook to publish the inputs */
     if (r == 0)

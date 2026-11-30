@@ -21,14 +21,36 @@
 #define FG_OW 3840u
 #define FG_OH 2160u
 #define FG_LEVELS 6 /* 1280x720 .. 40x23 */
-#define FG_PASSES 7
+#define FG_PASSES 8
 
 struct fg_push
 {
     uint32_t seq, ntimes;
     float t0, t1, t;
     uint32_t half_, hud_mask, stale; /* stale: bit 0 = no new motion (a menu), bit 1 = this frame starts a camera cut */
+    uint32_t rw, rh, dw, dh;
+    float sx, sy, near_z;
 };
+/* PASS 7 snapshots the game's motion/depth immediately after the upscaler records them.
+ * A double-buffered set of three prebuilt inline command blocks tracks live descriptors. */
+#define SNAP_MAX_WORDS 16384u
+struct fg_snap_blk
+{
+    uint32_t n;
+    uint32_t buf[SNAP_MAX_WORDS];
+};
+static fg_snap_blk g_snapblk[2][3];
+static VkCommandBuffer g_snapcmd[2][3] = {};
+static volatile int g_snap_set = -1;
+static uint32_t g_snap_key[16] = {};
+static volatile bool g_snap_on = true, g_snap_user_off = false;
+static volatile uint64_t g_snap_inserted = 0, g_snap_bad = 0, g_snap_rebuilds = 0, g_snap_build_fails = 0, g_snap_samecb = 0;
+static volatile uint64_t g_snap_last_seq = 0;
+static volatile uint32_t *g_fg_tags_cpu = nullptr;
+extern "C" uint32_t ps5vk_ps5_build_inline(VkCommandBuffer cmd, uint32_t *dst, uint32_t max_words,
+                                            const void *wait_address, uint32_t wait_value, uint32_t *marker,
+                                            uint32_t marker_value);
+static void mvfg_snap_rebuild(const uint32_t words[3][8], uint32_t rw, uint32_t rh);
 /* the fixed HUD rectangles (minimap, compass) shown from the nearer real frame; /data/ps5-fg-nohudmask turns it off */
 static volatile bool g_fg_hud_mask = true;
 /* HDR output: the game's display buffers are 2:10:10:10 words instead of four bytes, and the resolve pass unpacks
@@ -47,7 +69,7 @@ static int mvfg_detect_hdr(void)
     const volatile uint8_t *b = (const volatile uint8_t *)(uintptr_t)g_game_bufs[0];
     if (!b)
         return -1;
-    const uint32_t npx = g_buf_bytes >= 4u ? (uint32_t)(g_buf_bytes / 4u) : 3840u * 2176u, n = 4096u;
+    const uint32_t npx = 3840u * 2176u, n = 4096u;
     uint32_t ge_c0 = 0, ff = 0;
     for (uint32_t i = 0; i < n; i++)
     {
@@ -228,13 +250,13 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     }
     const VkDescriptorType SI = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                            ST = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, CS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    const VkDescriptorType t0[] = {SI, SI, SB, SB}, t1[] = {SB, ST, SB, ST, ST, SB}, t2[] = {ST, SB, SB},
-                           t3[] = {ST, SB, ST, ST, SB}, t4[] = {ST, ST}, t6[] = {CS, CS, ST, SB, SB, SB, ST};
+    const VkDescriptorType t0[] = {SI, SI, SB, SB}, t1[] = {SB, ST, SB, ST, ST}, t2[] = {ST, SB}, t3[] = {ST, SB, ST, ST},
+                           t4[] = {ST, ST}, t6[] = {CS, CS, ST, SB, SB, SB, ST}, t7[] = {SI, SI, SB, SB};
     const uint64_t c0 = tsc();
-    const bool ok = fg_pass(device, 0, t0, 4) && fg_pass(device, 1, t1, 6) && fg_pass(device, 2, t2, 3) &&
-                    fg_pass(device, 3, t3, 5) && fg_pass(device, 4, t4, 2) && fg_pass(device, 5, t4, 2) &&
-                    fg_pass(device, 6, t6, 7);
-    flog(L, "mvfg: 7 pipelines -> %s (%llu ms)\n", ok ? "ok" : "FAILED", (unsigned long long)(TSC_NS(c0, tsc()) / 1000000ull));
+    const bool ok = fg_pass(device, 0, t0, 4) && fg_pass(device, 1, t1, 5) && fg_pass(device, 2, t2, 2) &&
+                    fg_pass(device, 3, t3, 4) && fg_pass(device, 4, t4, 2) && fg_pass(device, 5, t4, 2) &&
+                    fg_pass(device, 6, t6, 7) && fg_pass(device, 7, t7, 4);
+    flog(L, "mvfg: 8 pipelines -> %s (%llu ms)\n", ok ? "ok" : "FAILED", (unsigned long long)(TSC_NS(c0, tsc()) / 1000000ull));
     if (!ok)
         return;
 
@@ -243,7 +265,7 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     void *tags_mapped = nullptr;
     g_fg_snap = fg_buffer(allocator, rn * 8u * 3u, false, nullptr);
     g_fg_keys = fg_buffer(allocator, rn * 4u * 2u, false, nullptr);
-    g_fg_tags = fg_buffer(allocator, 64, true, &tags_mapped);
+    g_fg_tags = fg_buffer(allocator, 128, true, &tags_mapped);
     g_fg_dil = fg_image(device, allocator, FG_RW, FG_RH);
     bool res = g_fg_snap && g_fg_keys && g_fg_tags && tags_mapped && g_fg_dil;
     for (int l = 0; l <= FG_LEVELS; l++)
@@ -258,14 +280,9 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     }
     if (tags_mapped)
     {
-        memset(tags_mapped, 0xff, 64); /* no frame has a snapshot yet */
-        uint32_t *rsz = (uint32_t *)tags_mapped + 4;
-        for (int i = 0; i < 4; i++)
-        {
-            rsz[2 * i] = FG_RW;
-            rsz[2 * i + 1] = FG_RH;
-        }
-        ps5vk_flush_cpu_cache(tags_mapped, 64);
+        memset(tags_mapped, 0xff, 128); /* no frame has a snapshot yet */
+        ps5vk_flush_cpu_cache(tags_mapped, 128);
+        g_fg_tags_cpu = (volatile uint32_t *)tags_mapped;
     }
     VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sci.magFilter = VK_FILTER_LINEAR;
@@ -308,7 +325,7 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     w.image(SI, g_mv_views[0]); /* the game's motion (raw words installed per block) */
     w.image(SI, g_mv_views[1]); /* the game's depth */
     w.buffer(g_fg_snap, snap_bytes);
-    w.buffer(g_fg_tags, 64);
+    w.buffer(g_fg_tags, 128);
     w.commit(device);
     g_fg_set_prep = alloc_set(1);
     w.begin(g_fg_set_prep);
@@ -317,13 +334,11 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     w.buffer(g_fg_keys, keys_bytes);
     w.image(ST, g_fg_lvl[0][0]);
     w.image(ST, g_fg_lvl[1][0]);
-    w.buffer(g_fg_tags, 64);
     w.commit(device);
     g_fg_set_scatter = alloc_set(2);
     w.begin(g_fg_set_scatter);
     w.image(ST, g_fg_dil);
     w.buffer(g_fg_keys, keys_bytes);
-    w.buffer(g_fg_tags, 64);
     w.commit(device);
     g_fg_set_scatter2 = alloc_set(3);
     w.begin(g_fg_set_scatter2);
@@ -331,7 +346,6 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     w.buffer(g_fg_keys, keys_bytes);
     w.image(ST, g_fg_lvl[0][0]);
     w.image(ST, g_fg_lvl[1][0]);
-    w.buffer(g_fg_tags, 64);
     w.commit(device);
     sets = g_fg_set_snap && g_fg_set_prep && g_fg_set_scatter && g_fg_set_scatter2;
     for (int h = 0; h < 2; h++)
@@ -368,7 +382,7 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
                 w.image(ST, g_fg_lvl[g][0]);
                 w.buffer(g_fg_keys, keys_bytes);
                 w.buffer(g_fg_snap, snap_bytes);
-                w.buffer(g_fg_tags, 64);
+                w.buffer(g_fg_tags, 128);
                 w.image(ST, out);
                 w.commit(device);
                 sets = sets && g_fg_set_resolve[r][g][target];
@@ -376,11 +390,6 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     g_fg_ready = sets;
     flog(L, "mvfg: descriptor sets -> %s; %s (mkdir /data/ps5-fg-mvfg to switch from LSFG)\n", sets ? "ok" : "FAILED",
          sets ? "READY" : "not available");
-    if (g_backend && g_backend->IsMvfgOnly())
-    {
-        g_fg_on = g_fg_ready;
-        flog(L, "mvfg: standalone MVFG-only mode active (g_fg_on=%d)\n", (int)g_fg_on);
-    }
 }
 
 /* with the live switches (the worker thread) */
@@ -432,7 +441,7 @@ static void mvfg_poll(void)
              cut_on ? "show the nearer real frame" : "are interpolated like the rest");
     }
     /* with 10-bit buffers LSFG's picture is garbage, so HDR output selects this generator by itself */
-    const bool want = g_fg_ready && ((g_backend && g_backend->IsMvfgOnly()) || stat("/data/ps5-fg-mvfg", &st) == 0 || g_fg_hdr);
+    const bool want = g_fg_ready && (stat("/data/ps5-fg-mvfg", &st) == 0 || g_fg_hdr);
     if (want == g_fg_on)
         return;
     g_fg_on = want;
@@ -452,6 +461,65 @@ static void fg_dispatch(VkCommandBuffer cmd, int pass, VkDescriptorSet set, cons
     vkCmdDispatch(cmd, (w + 7u) / 8u, (h + 7u) / 8u, 1);
 }
 
+/* Prebuild one PASS 7 snapshot command block per ring slot. The game-thread upscaler hook inserts
+ * these blocks immediately after the game's own upscaler work, before the title can reuse the targets. */
+static void mvfg_snap_rebuild(const uint32_t words[3][8], uint32_t rw, uint32_t rh)
+{
+    const int set = g_snap_set < 0 ? 0 : 1 - g_snap_set;
+    if (!g_snapcmd[set][0])
+    {
+        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = g_pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 3;
+        if (!g_pool || vkAllocateCommandBuffers(g_vkdevice, &ai, g_snapcmd[set]) != VK_SUCCESS)
+        {
+            g_snap_on = false;
+            flog("/data/ps5-worker.txt", "mvfg: snapshot-at-upscaler command buffers FAILED; using flip snapshot\n");
+            return;
+        }
+    }
+    for (uint32_t slot = 0; slot < 3; ++slot)
+    {
+        VkCommandBuffer c = g_snapcmd[set][slot];
+        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        if (vkResetCommandBuffer(c, 0) != VK_SUCCESS || vkBeginCommandBuffer(c, &bi) != VK_SUCCESS)
+        {
+            ++g_snap_build_fails;
+            return;
+        }
+        fg_push pc = {};
+        pc.half_ = slot;
+        pc.rw = rw;
+        pc.rh = rh;
+        pc.sx = (float)FG_OW / (float)rw;
+        pc.sy = (float)FG_OH / (float)rh;
+        pc.near_z = 0.05f;
+        fg_dispatch(c, 7, g_fg_set_snap, pc, rw, rh);
+        if (vkEndCommandBuffer(c) != VK_SUCCESS)
+        {
+            ++g_snap_build_fails;
+            return;
+        }
+        const uint32_t n = ps5vk_ps5_build_inline(c, g_snapblk[set][slot].buf, SNAP_MAX_WORDS, nullptr, 0,
+                                                   (uint32_t *)(g_fg_tags_cpu + 15), 1u);
+        if (n == 0)
+        {
+            ++g_snap_build_fails;
+            g_snap_on = false;
+            flog("/data/ps5-worker.txt", "mvfg: snapshot-at-upscaler block build failed; using flip snapshot\n");
+            return;
+        }
+        g_snapblk[set][slot].n = n;
+    }
+    memcpy(g_snap_key, words[0], 32);
+    memcpy(g_snap_key + 8, words[1], 32);
+    __atomic_store_n(&g_snap_set, set, __ATOMIC_RELEASE);
+    ++g_snap_rebuilds;
+    flog("/data/ps5-worker.txt", "mvfg: snapshot-at-upscaler blocks built (set %d, %u words, render %ux%u)\n",
+         set, g_snapblk[set][0].n, rw, rh);
+}
+
 /* the worker, in place of LSFG's Record: true when this block writes `gens` generated frames into output set target */
 static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32_t target)
 {
@@ -467,12 +535,40 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     ps5vk_ps5_set_raw_view(g_mv_views[1], words[1]);
     if (gens < 1 || gens > 2)
         gens = 1;
+    /* Extract live render dimensions (DRS-aware) from the motion-vector RDNA2 image descriptor */
+    uint32_t rw = (((words[0][2] & 0x3fffu) << 2) | (words[0][1] >> 30)) + 1u;
+    uint32_t rh = ((words[0][2] >> 14) & 0x3fffu) + 1u;
+    if (rw < 640u || rw > FG_RW || rh < 360u || rh > FG_RH)
+    {
+        rw = FG_RW;
+        rh = FG_RH;
+    }
+    /* Extract live camera near plane in metres from upscaler input +0x40 (low 32 bits of in[8]) */
+    float near_z = 0.05f;
+    {
+        const uint32_t nb = (uint32_t)(in[8] & 0xffffffffu);
+        float cand = 0.0f;
+        memcpy(&cand, &nb, sizeof(cand));
+        if (cand >= 0.005f && cand <= 5.0f)
+            near_z = cand;
+    }
+    uint32_t lw[FG_LEVELS + 1], lh[FG_LEVELS + 1];
+    for (int l = 0; l <= FG_LEVELS; l++)
+    {
+        lw[l] = l == 0 ? rw : (lw[l - 1] + 1u) / 2u;
+        lh[l] = l == 0 ? rh : (lh[l - 1] + 1u) / 2u;
+    }
     fg_push pc = {};
     pc.seq = (uint32_t)seq;
     pc.ntimes = gens;
     pc.t0 = gens == 2 ? 1.0f / 3.0f : 0.5f;
     pc.t1 = 2.0f / 3.0f;
     pc.hud_mask = (g_fg_hud_mask ? 1u : 0u) | (g_fg_hdr ? 2u : 0u); /* bit 1: 10-bit display buffers (mvfg.comp) */
+    pc.rw = rw;
+    pc.rh = rh;
+    pc.sx = (float)FG_OW / (float)rw;
+    pc.sy = (float)FG_OH / (float)rh;
+    pc.near_z = near_z;
     /* did the game run its upscaler (new motion) since the last block? */
     const uint64_t calls = g_mv_calls;
     const uint64_t new_calls = calls - g_fg_calls_seen;
@@ -486,22 +582,43 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     g_fg_cuts_seen = cuts;
     g_fg_cut_blocks += cut;
     pc.stale = (stale ? 1u : 0u) | (cut ? 2u : 0u);
-    fg_dispatch(cmd, 0, g_fg_set_snap, pc, FG_RW, FG_RH); /* frame seq+1's motion + depth into its slot */
+    if (g_snap_on && !g_snap_user_off && g_fg_tags_cpu)
+    {
+        if (g_snap_set < 0 || memcmp(g_snap_key, words[0], 32) != 0 || memcmp(g_snap_key + 8, words[1], 32) != 0)
+            mvfg_snap_rebuild(words, rw, rh);
+    }
+    /* Keep the old flip-time path available if the upscaler snapshot is explicitly disabled or cannot build. */
+    if (!g_snap_on || g_snap_user_off || g_snap_set < 0)
+        fg_dispatch(cmd, 0, g_fg_set_snap, pc, rw, rh);
     const bool can = g_fg_last_seq == seq - 1 && count >= 1;
     g_fg_last_seq = seq;
     g_fg_blocks++;
     if (!can)
         return false;
-    fg_dispatch(cmd, 1, g_fg_set_prep, pc, FG_RW, FG_RH);
-    fg_dispatch(cmd, 2, g_fg_set_scatter, pc, FG_RW, FG_RH);
-    fg_dispatch(cmd, 3, g_fg_set_scatter2, pc, FG_RW, FG_RH);
+    fg_dispatch(cmd, 1, g_fg_set_prep, pc, rw, rh);
+    fg_dispatch(cmd, 2, g_fg_set_scatter, pc, rw, rh);
+    fg_dispatch(cmd, 3, g_fg_set_scatter2, pc, rw, rh);
     for (uint32_t h = 0; h < gens; h++)
     {
         for (int l = 0; l < FG_LEVELS; l++)
-            fg_dispatch(cmd, 4, g_fg_set_down[h][l], pc, g_fg_lvl_w[l + 1], g_fg_lvl_h[l + 1]);
+        {
+            pc.rw = lw[l];
+            pc.rh = lh[l];
+            pc.dw = lw[l + 1];
+            pc.dh = lh[l + 1];
+            fg_dispatch(cmd, 4, g_fg_set_down[h][l], pc, lw[l + 1], lh[l + 1]);
+        }
         for (int l = FG_LEVELS - 1; l >= 0; l--)
-            fg_dispatch(cmd, 5, g_fg_set_up[h][l], pc, g_fg_lvl_w[l], g_fg_lvl_h[l]);
+        {
+            pc.rw = lw[l];
+            pc.rh = lh[l];
+            pc.dw = lw[l + 1];
+            pc.dh = lh[l + 1];
+            fg_dispatch(cmd, 5, g_fg_set_up[h][l], pc, lw[l], lh[l]);
+        }
     }
+    pc.rw = rw;
+    pc.rh = rh;
     for (uint32_t g = 0; g < gens; g++)
     {
         pc.t = g == 0 ? pc.t0 : pc.t1;
